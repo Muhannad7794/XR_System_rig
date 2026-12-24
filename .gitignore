@@ -1,8 +1,7 @@
-# exe files
-ZED_livelink_mono.exe
-
 # local files
 Documents - Shortcut.lnk
 calibration_chart.webp
 *.png
 *.jpg
+__pycache__/
+diagnostics/grab_test_logs/*_frames.csv
