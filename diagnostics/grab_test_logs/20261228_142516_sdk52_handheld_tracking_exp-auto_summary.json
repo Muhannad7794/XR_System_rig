@@ -1,0 +1,57 @@
+{
+  "started": "2026-12-28T14:25:16",
+  "label": "sdk52_handheld",
+  "settings": {
+    "load": "tracking",
+    "exposure": "auto",
+    "resolution": "HD1080",
+    "fps": 30
+  },
+  "environment": {
+    "sdk_version": "5.2.3",
+    "l4t_release": "# R36 (release), REVISION: 4.3, GCID: 38968081, BOARD: generic, EABI: aarch64, DATE: Wed Jan  8 01:49:37 UTC 2025",
+    "camera_serial": 30014451,
+    "rectified_left_intrinsics_px": {
+      "fx": 1050.1997,
+      "fy": 1050.1997,
+      "cx": 978.7461,
+      "cy": 544.03
+    },
+    "sdk_default_tracking_mode": "GEN 1",
+    "exposure_at_end": {
+      "automatic": 1,
+      "exposure": 30,
+      "gain": 19
+    }
+  },
+  "results": {
+    "duration_s": 180.0,
+    "frames": 5376,
+    "mean_fps": 29.863,
+    "gaps": 3,
+    "gaps_per_minute": 1.0,
+    "missing_frames": 6,
+    "missing_percent": 0.111,
+    "longest_interval_ms": 100.365,
+    "median_interval_ms": 33.494,
+    "failed_grabs": {},
+    "sdk_dropped_frames": 17
+  },
+  "gaps": [
+    {
+      "time_s": 7.325,
+      "interval_ms": 100.357,
+      "missing": 2
+    },
+    {
+      "time_s": 138.5448,
+      "interval_ms": 100.121,
+      "missing": 2
+    },
+    {
+      "time_s": 143.6628,
+      "interval_ms": 100.365,
+      "missing": 2
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "started": "2026-12-28T13:37:22",
+  "label": "check",
+  "settings": {
+    "load": "none",
+    "exposure": "auto",
+    "resolution": "HD1080",
+    "fps": 30
+  },
+  "environment": {
+    "sdk_version": "5.2.3",
+    "l4t_release": "# R36 (release), REVISION: 4.3, GCID: 38968081, BOARD: generic, EABI: aarch64, DATE: Wed Jan  8 01:49:37 UTC 2025",
+    "camera_serial": 30014451,
+    "rectified_left_intrinsics_px": {
+      "fx": 1050.1227,
+      "fy": 1050.1227,
+      "cx": 978.7456,
+      "cy": 544.0322
+    },
+    "sdk_default_tracking_mode": "GEN 1",
+    "exposure_at_end": {
+      "automatic": 1,
+      "exposure": 100,
+      "gain": 4
+    }
+  },
+  "results": {
+    "duration_s": 10.0,
+    "frames": 298,
+    "mean_fps": 29.593,
+    "gaps": 2,
+    "gaps_per_minute": 11.96,
+    "missing_frames": 3,
+    "missing_percent": 0.997,
+    "longest_interval_ms": 100.499,
+    "median_interval_ms": 33.499,
+    "failed_grabs": {},
+    "sdk_dropped_frames": 9
+  },
+  "gaps": [
+    {
+      "time_s": 0.0699,
+      "interval_ms": 69.856,
+      "missing": 1
+    },
+    {
+      "time_s": 9.0326,
+      "interval_ms": 100.499,
+      "missing": 2
+    }
+  ]
+}
