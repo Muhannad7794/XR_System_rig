@@ -1,25 +1,34 @@
 #!/bin/bash
-echo "Maximizing Jetson Performance..."
+# Starts the rig software from this repository: the depth and tracking
+# streamer and the clock responder, side by side in one tmux session.
+
+SESSION="zed_rig"
+RIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/multi_arch"
+
+for f in zed_ndi_streamer.py zed_clock_responder.py ZEDLiveLinkConfig.json; do
+  if [ ! -f "$RIG_DIR/$f" ]; then
+    echo "[ERROR] Missing file: $RIG_DIR/$f"
+    exit 1
+  fi
+done
+
+echo "Setting maximum performance..."
 sudo nvpmodel -m 0
 sudo jetson_clocks
 
-echo "Cleaning up lingering background processes..."
-killall Xvfb 2>/dev/null
-rm -f /tmp/.X*-lock
-killall -9 python3 2>/dev/null
-killall -9 ZED_livelink_mono 2>/dev/null
-tmux kill-session -t zed_rig 2>/dev/null
+echo "Stopping earlier rig processes..."
+tmux kill-session -t "$SESSION" 2>/dev/null
+pkill -f "python3 zed_ndi_streamer.py"
+pkill -f "python3 zed_clock_responder.py"
+sleep 2
 
-echo "Initializing Tracking Pipeline..."
-tmux new-session -d -s zed_rig -c ~/VP_Sys_launcher
+echo "Starting the rig from $RIG_DIR"
+# Top pane: streamer. Owns the camera, sends tracking (UDP) and depth (NDI).
+tmux new-session -d -s "$SESSION" -c "$RIG_DIR"
+tmux send-keys -t "$SESSION:0.0" 'python3 zed_ndi_streamer.py' C-m
 
-# Top pane: rig streamer. Owns the camera and sends LiveLink tracking (UDP)
-# and the depth map (NDI) from a single ZED SDK instance.
-tmux send-keys -t zed_rig:0.0 'python3 zed_ndi_streamer.py' C-m
+# Bottom pane: clock responder. Answers time requests from the workstation.
+tmux split-window -v -t "$SESSION:0" -c "$RIG_DIR"
+tmux send-keys -t "$SESSION:0.1" 'python3 zed_clock_responder.py' C-m
 
-# Bottom pane: clock responder (answers time requests from the workstation)
-tmux split-window -v -t zed_rig:0 -c ~/VP_Sys_launcher
-tmux send-keys -t zed_rig:0.1 'python3 zed_clock_responder.py' C-m
-
-# Keep the window open and attached
-tmux attach-session -t zed_rig
+tmux attach-session -t "$SESSION"
