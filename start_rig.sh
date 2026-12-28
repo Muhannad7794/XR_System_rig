@@ -5,7 +5,7 @@
 SESSION="zed_rig"
 RIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/multi_arch"
 
-for f in zed_ndi_streamer.py zed_clock_responder.py ZEDLiveLinkConfig.json; do
+for f in zed_ndi_streamer.py scene_snapshot.py zed_clock_responder.py ZEDLiveLinkConfig.json; do
   if [ ! -f "$RIG_DIR/$f" ]; then
     echo "[ERROR] Missing file: $RIG_DIR/$f"
     exit 1

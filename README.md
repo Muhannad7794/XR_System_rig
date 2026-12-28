@@ -4,12 +4,12 @@ This repository holds the software that runs **on the camera rig** of a base-fre
 
 "Base-free" means that the tracking needs no external base stations or markers: the ZED on the rig measures its own movement.
 
-| Folder                        | Purpose                                                     | When it is used                                        |
-| ----------------------------- | ----------------------------------------------------------- | ------------------------------------------------------ |
-| [`multi_arch/`](multi_arch)   | Live system: tracking, depth and body data, clock alignment | While shooting                                         |
-| [`recording/`](recording)     | Records calibration datasets from the ZED                   | Before a shoot, when the cameras or lens have changed  |
-| [`diagnostics/`](diagnostics) | Measures how reliably the ZED delivers frames               | After hardware or SDK changes, or when tracking stalls |
-| [`mono_arch/`](mono_arch)     | Earlier version for a single Windows PC                     | Kept for reference, not maintained                     |
+| Folder                        | Purpose                                                                                       | When it is used                                        |
+| ----------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [`multi_arch/`](multi_arch)   | Live system: tracking, depth and body data, clock alignment, scene scan for the lighting node | While shooting                                         |
+| [`recording/`](recording)     | Records calibration datasets from the ZED                                                     | Before a shoot, when the cameras or lens have changed  |
+| [`diagnostics/`](diagnostics) | Measures how reliably the ZED delivers frames                                                 | After hardware or SDK changes, or when tracking stalls |
+| [`mono_arch/`](mono_arch)     | Earlier version for a single Windows PC                                                       | Kept for reference, not maintained                     |
 
 ---
 
@@ -20,6 +20,7 @@ This repository holds the software that runs **on the camera rig** of a base-fre
 - [Interfaces](#interfaces)
 - [Setup](#setup)
 - [Running the rig](#running-the-rig)
+- [Scene scan for the lighting node](#scene-scan-for-the-lighting-node)
 - [Configuration](#configuration)
 - [Reading the timing log](#reading-the-timing-log)
 - [Measured performance](#measured-performance)
@@ -45,6 +46,7 @@ flowchart LR
             GRAB --> DEPTH["2. depth map"]
             GRAB --> BODY["3. skeletons"]
             DEPTH --> ENC["encode to 8-bit codes"] --> SEND["NDI send"]
+            DEPTH -.->|"on request"| SNAP["scene_snapshot.py"]
         end
         CLOCK["zed_clock_responder.py"]
     end
@@ -54,6 +56,8 @@ flowchart LR
         NDI["NDI receiver, occlusion materials"]
     end
 
+    LIGHT["Lighting node<br/>(XR_System_Lighting)"]
+    SNAP -.->|"TCP 2002, depth + pose"| LIGHT
     POSE -->|"UDP 2000"| LL
     BODY -->|"UDP 2000"| LL
     SEND -->|"NDI"| NDI
@@ -89,6 +93,14 @@ If encoding or sending falls behind, the oldest waiting depth frame is discarded
 
 The ZED SDK gives each depth pixel a confidence value from 1 (reliable) to 100 (unreliable). Pixels above the threshold (default 50) are removed on the Jetson and sent as an explicit "invalid" code. "Far away" and "unknown" are therefore different values, and the renderer decides how to treat unknown pixels. How many pixels this removes, and where, is analysed in [`XR_System_Occlusion`](https://github.com/Muhannad7794/XR_System_Occlusion).
 
+### The rig also scans the scene for the lighting node
+
+The lighting node knows the direction of every lamp, but not its distance. The ZED can measure that distance, but only one program can use the camera. The streamer therefore answers scan requests itself. Without a request, this costs one comparison per frame. During a request, a reduced depth map is copied for a few frames, after the camera pose has been sent. Only frames with a valid camera position are used. If the scan service cannot start, the rig runs without it.
+
+### The person mask is optional
+
+The body model can also return the outline of each person. With `enable_segmentation`, this mask travels in the alpha channel of the depth video, so that it always belongs to the same image as the depth. The depth frame then waits for the body model, which makes it a few milliseconds later. The setting is off until the Unreal Engine materials use the mask.
+
 ### The clocks are compared, not synchronised
 
 The ZED stamps each frame with the Jetson's clock, while Unreal Engine uses the workstation's clock. Instead of changing either clock, the workstation measures the difference between them. It sends a small packet with its own time, and the Jetson adds its receive and reply times:
@@ -107,12 +119,13 @@ The formula assumes that both directions take equally long. When they do not, th
 
 ## Interfaces
 
-| Data           | Transport   | Port or name       | Content                                                                         |
-| -------------- | ----------- | ------------------ | ------------------------------------------------------------------------------- |
-| Camera pose    | UDP, JSON   | 2000               | Position, orientation, capture time                                             |
-| Skeletons      | UDP, JSON   | 2000               | 38 joints per person (BODY_38), capture time                                    |
-| Depth map      | NDI video   | `ZED_Depth_Stream` | 8-bit depth codes; NDI timecode = capture time                                  |
-| Clock exchange | UDP, binary | 2001               | See the header of [`zed_clock_responder.py`](multi_arch/zed_clock_responder.py) |
+| Data           | Transport   | Port or name       | Content                                                                                                     |
+| -------------- | ----------- | ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Camera pose    | UDP, JSON   | 2000               | Position, orientation, capture time                                                                         |
+| Skeletons      | UDP, JSON   | 2000               | 38 joints per person (BODY_38), capture time                                                                |
+| Depth map      | NDI video   | `ZED_Depth_Stream` | 8-bit depth codes; NDI timecode = capture time                                                              |
+| Clock exchange | UDP, binary | 2001               | See the header of [`zed_clock_responder.py`](multi_arch/zed_clock_responder.py)                             |
+| Scene scan     | TCP, HTTP   | 2002               | Depth maps, lens values and camera pose on request, see [`scene_snapshot.py`](multi_arch/scene_snapshot.py) |
 
 Positions are in millimetres, in a right-handed coordinate system with Y up. Capture times are nanoseconds since 1 January 1970 (Jetson clock).
 
@@ -127,6 +140,8 @@ Positions are in millimetres, in a right-handed coordinate system with Y up. Cap
 ```
 code = round(235 * (depth - depth_min) / (depth_max - depth_min))
 ```
+
+**Alpha channel (person mask).** With `enable_segmentation`, 255 marks a pixel of a tracked person and 0 any other pixel. A frame without a mask has 255 everywhere, which means "no information": the receiver should then use the depth codes alone. The depth codes never depend on the mask.
 
 With the default range, one code step is 5.5 m / 235 = **23 mm**. This is the finest depth difference the renderer can receive. A shorter range gives finer steps: 1 m to 4 m gives 13 mm.
 
@@ -204,6 +219,30 @@ The first start with a new ZED SDK version or body model can take several minute
 
 ---
 
+## Scene scan for the lighting node
+
+While the rig is running, [`XR_System_Lighting`](https://github.com/Muhannad7794/XR_System_Lighting) can request a depth scan to find the positions of the lamps. Nothing has to be started on the rig for this. On the lighting computer:
+
+```bash
+./setup_scan.sh
+```
+
+- **Scan after every start of the rig software.** Each start sets a new origin for all positions, so lamp positions from an earlier run no longer fit.
+- **Keep the rig still** during the scan, and make sure the backs of the lamps are visible and lit.
+- **Do not scan during a take.** The default scan of 10 frames sends about 10 MB over the same Wi-Fi as tracking and depth.
+
+The upper pane reports each scan with a `[SNAPSHOT]` line.
+
+> The scan service has no password. Use it on a trusted network only.
+
+To test it without the lighting node, from any computer on the network:
+
+```bash
+curl -o scan.npz "http://<jetson-ip>:2002/snapshot?frames=10"
+```
+
+---
+
 ## Configuration
 
 **[`ZEDLiveLinkConfig.json`](multi_arch/ZEDLiveLinkConfig.json)** holds the camera, tracking and network settings. Changes take effect at the next start.
@@ -216,11 +255,14 @@ The first start with a new ZED SDK version or body model can take several minute
 | `input`, `input_path`             | `USB_ID`, 0       | Camera source. `USB_SERIAL` selects a camera by serial number, `SVO` plays a recording for tests without a camera             |
 | `resolution`, `fps`               | `HD1080`, 30      | Camera mode                                                                                                                   |
 | `depth_mode`                      | `NEURAL`          | Depth method. The occlusion filters are tuned for this mode                                                                   |
+| `mode`                            | `GEN_1`           | Positional tracking method: `GEN_1`, `GEN_2` or `GEN_3`. `GEN_1` is the default of ZED SDK 5.2                                |
 | `set_floor_as_origin`             | `true`            | Height is measured from the detected floor                                                                                    |
 | `enable_area_memory`              | `true`            | Recognises known places again and corrects accumulated drift                                                                  |
 | `enable_imu_fusion`               | `true`            | Combines the images with the ZED's motion sensor                                                                              |
 | `detection_model`                 | `HUMAN_BODY_FAST` | Body model. `MEDIUM` and `ACCURATE` lower the frame rate (see below)                                                          |
 | `body_format`                     | `BODY_38`         | 38-joint skeleton expected by the Unreal Engine project                                                                       |
+| `enable_segmentation`             | `false`           | Sends the person mask in the alpha channel of the depth video. Needs `send_bodies`                                            |
+| `SceneSnapshotParameters`         | `true`, 2002      | `enabled` and `port` of the scene scan                                                                                        |
 
 **Streamer options** (`python3 zed_ndi_streamer.py --help`):
 
@@ -238,16 +280,17 @@ The first start with a new ZED SDK version or body model can take several minute
 
 Every five seconds the streamer prints one line. Pairs such as `33.4/36.4` are mean and maximum in milliseconds.
 
-| Field             | Meaning                                                                | Healthy at 30 fps                             |
-| ----------------- | ---------------------------------------------------------------------- | --------------------------------------------- |
-| `capture`, `sent` | Frames per second read from the camera, and sent as depth              | Both close to 30                              |
-| `dropped a/b`     | Depth frames discarded before encoding / before sending                | `0/0`                                         |
-| `grab+retrieve`   | Whole camera loop, including the wait for the next frame               | Mean near 33.3; a maximum near 100 is a stall |
-| `process`, `send` | Encoding, and the NDI call                                             | Each clearly below 33                         |
-| `latency`         | From the end of the grab to the end of the NDI send                    | About 30                                      |
-| `no-data`         | Share of pixels marked invalid                                         | Depends on the scene                          |
-| `camera`          | Pose packets per second, and time from grab to sending                 | Below 1 ms                                    |
-| `body`            | Skeleton packets per second, and time spent waiting for the body model | Depends on the model                          |
+| Field             | Meaning                                                                               | Healthy at 30 fps                             |
+| ----------------- | ------------------------------------------------------------------------------------- | --------------------------------------------- |
+| `capture`, `sent` | Frames per second read from the camera, and sent as depth                             | Both close to 30                              |
+| `dropped a/b`     | Depth frames discarded before encoding / before sending                               | `0/0`                                         |
+| `grab+retrieve`   | Whole camera loop, including the wait for the next frame                              | Mean near 33.3; a maximum near 100 is a stall |
+| `process`, `send` | Encoding, and the NDI call                                                            | Each clearly below 33                         |
+| `latency`         | From the end of the grab to the end of the NDI send                                   | About 30                                      |
+| `no-data`         | Share of pixels marked invalid                                                        | Depends on the scene                          |
+| `camera`          | Pose packets per second, and time from grab to sending                                | Below 1 ms                                    |
+| `body`            | Skeleton packets per second, and time spent waiting for the body model                | Depends on the model                          |
+| `mask`            | Share of depth frames that carry a person mask. Shown only with `enable_segmentation` | Near 100% with a person in view               |
 
 ---
 
@@ -361,7 +404,7 @@ Results are written to `diagnostics/grab_test_logs/`: a JSON summary and a CSV w
 ## Known limits
 
 - **Occasional stalls of about 100 ms.** In a measurement of 50 five-second windows, about 17 contained such a stall. They occur while reading the camera, before any network transfer. The cause is not known yet; the frame gap test was written to find it.
-- **The positional tracking method is not set.** The ZED SDK offers several, and the streamer uses the default of the installed version. An SDK update can therefore change the tracking behaviour.
+- **The person mask has not been measured yet.** Its effect on the frame rate and on the depth delay is unknown for this hardware.
 - **Depth outside the chosen range is clamped.** Everything beyond `--depth-max` is sent as the farthest value, and everything closer than `--depth-min` as the nearest.
 - **Recordings depend on the SDK version.** An SVO2 file written by a newer ZED SDK may not open with an older one. The Docker image in `XR_System_Occlusion` has to match.
 
@@ -369,16 +412,18 @@ Results are written to `diagnostics/grab_test_logs/`: a JSON summary and a CSV w
 
 ## Troubleshooting
 
-| Problem                                          | Check                                                                                                                                      |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Camera does not open                             | Another program is using it: the rig streamer, the recorder or the frame gap test                                                          |
-| No tracking in Unreal Engine                     | `ip` in the configuration file, UDP port 2000 in the workstation's firewall, both computers on the same network                            |
-| Tracking arrives, but capture times are not used | The clock responder is running, and UDP port 2001 on the Jetson is reachable. The lower pane should list the workstation under `clients`   |
-| `ZED_Depth_Stream` is not found                  | NDI searches the local network only. If an NDI Discovery Server is used, `NDI_DISCOVERY_SERVER` must be set on the Jetson before the start |
-| Occlusion at the wrong distance                  | `DepthMin` and `DepthMax` in Unreal Engine match the values the streamer prints                                                            |
-| Tracking delay varies strongly                   | Wi-Fi. On a busy 2.4 GHz band the clock exchange averaged 12 to 50 ms per round trip with time-outs; use 5 GHz                             |
-| Frame rate below 30 fps with a person in view    | `detection_model` is not set to `HUMAN_BODY_FAST`                                                                                          |
-| Code changes have no effect                      | The rig was not restarted: run `start_rig.sh` again                                                                                           |
+| Problem                                                   | Check                                                                                                                                      |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Camera does not open                                      | Another program is using it: the rig streamer, the recorder or the frame gap test                                                          |
+| No tracking in Unreal Engine                              | `ip` in the configuration file, UDP port 2000 in the workstation's firewall, both computers on the same network                            |
+| Tracking arrives, but capture times are not used          | The clock responder is running, and UDP port 2001 on the Jetson is reachable. The lower pane should list the workstation under `clients`   |
+| `ZED_Depth_Stream` is not found                           | NDI searches the local network only. If an NDI Discovery Server is used, `NDI_DISCOVERY_SERVER` must be set on the Jetson before the start |
+| Occlusion at the wrong distance                           | `DepthMin` and `DepthMax` in Unreal Engine match the values the streamer prints                                                            |
+| The lighting node gets no scan                            | The upper pane shows `[SNAPSHOT] Depth snapshots available` at the start, and TCP port 2002 is reachable                                   |
+| Scan refused: too few frames with a valid camera position | Tracking is lost. Point the rig at a part of the room with visible detail and repeat                                                       |
+| Tracking delay varies strongly                            | Wi-Fi. On a busy 2.4 GHz band the clock exchange averaged 12 to 50 ms per round trip with time-outs; use 5 GHz                             |
+| Frame rate below 30 fps with a person in view             | `detection_model` is not set to `HUMAN_BODY_FAST`                                                                                          |
+| Code changes have no effect                               | The rig was not restarted: run `start_rig.sh` again                                                                                        |
 
 ---
 
@@ -389,3 +434,4 @@ Results are written to `diagnostics/grab_test_logs/`: a JSON summary and a CSV w
 | [`XR_System_runtime`](https://github.com/Muhannad7794/XR_System_runtime)     | Unreal Engine project: receives this data, renders and composites      |
 | [`XR_System_Occlusion`](https://github.com/Muhannad7794/XR_System_Occlusion) | Offline pipeline: temporal and spatial calibration, occlusion analysis |
 | [`XR_System_Tracking`](https://github.com/Muhannad7794/XR_System_Tracking)   | Analysis and modelling of the camera smoothing                         |
+| [`XR_System_Lighting`](https://github.com/Muhannad7794/XR_System_Lighting)   | Measures the lights of the set, using the scene scan of this rig       |

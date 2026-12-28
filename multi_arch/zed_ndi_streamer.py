@@ -17,6 +17,10 @@ Responsibilities
    gating), encodes the result as an 8-bit grayscale BGRA frame and publishes
    it over NDI as "ZED_Depth_Stream". Every NDI frame carries the ZED image
    capture time as its NDI timecode.
+4. Optionally marks the pixels that belong to a person in the alpha channel of
+   the depth frame (see "Person mask").
+5. Answers requests for a depth snapshot of the scene over HTTP (see
+   scene_snapshot.py). Used by the lighting node to locate the lights.
 
 All outputs of one frame carry the same capture timestamp (ZED
 TIME_REFERENCE.IMAGE, Jetson system clock, nanoseconds since the Unix epoch).
@@ -78,8 +82,8 @@ by the Unreal Engine plugin. NaN values are sent as 0.
 
 Encoding
 --------
-Every output pixel is one 8-bit code, written to the B, G and R channels
-(alpha is 255):
+Every output pixel is one 8-bit code, written to the B, G and R channels (the
+alpha channel is described under "Person mask"):
 
     code 0 .. CODE_MAX_VALID (235)   valid depth, linear between --depth-min
                                      (code 0) and --depth-max (code 235).
@@ -101,6 +105,23 @@ which is needed for the fill to behave correctly in rooms of any size.
 
 The renderer must use the same depth range and the same code layout. The
 startup banner prints the values to enter in Unreal Engine.
+
+Person mask (alpha channel)
+---------------------------
+With "enable_segmentation": true in BodyTrackingParameters, the body model also
+returns the outline of each tracked person:
+
+    alpha 255   the pixel belongs to a tracked person
+    alpha 0     the pixel does not belong to a tracked person
+
+A frame without any mask has alpha 255 everywhere, which means "no information".
+This is the case for every frame while segmentation is off, and for single
+frames in which the SDK returns no mask. The receiver should then rely on the
+depth codes alone. The depth codes never depend on the mask.
+
+The mask and the depth map of a frame come from the same image. The depth frame
+therefore has to wait for the body model, and is queued after the body packets
+instead of before them. While segmentation is off, the order is unchanged.
 
 Depth refinement (occlusion pipeline, stage 1)
 ----------------------------------------------
@@ -136,6 +157,8 @@ Timing log (every TIMING_INTERVAL_S seconds)
                      from the end of grab() until the packet is sent, in ms.
     body             Body packets per second, and mean/maximum time spent
                      waiting for and sending the body data of one frame, in ms.
+    mask             Share of the depth frames that carry a person mask. Shown
+                     only while segmentation is on.
 """
 
 import argparse
@@ -153,6 +176,9 @@ import traceback
 import numpy as np
 import pyzed.sl as sl
 import NDIlib as ndi
+
+from scene_snapshot import DEFAULT_PORT as DEFAULT_SNAPSHOT_PORT
+from scene_snapshot import SceneSnapshot
 
 # Default depth range in metres, changeable with --depth-min / --depth-max.
 # Valid depth is mapped linearly onto codes 0 .. CODE_MAX_VALID. The same range
@@ -176,6 +202,11 @@ ROLE_ANIMATION = 2
 CODE_MAX_VALID = 235
 CODE_INVALID = 255
 CODE_INVALID_THRESHOLD = 245
+
+# Alpha channel values (see "Person mask" in the module docstring).
+ALPHA_PERSON = 255
+ALPHA_NO_PERSON = 0
+ALPHA_NO_INFORMATION = 255
 
 # Confidence threshold applied by the ZED SDK when no value is requested.
 SDK_DEFAULT_CONFIDENCE = 95
@@ -376,14 +407,16 @@ def poll_console():
 class Frame:
     """A buffer travelling through the pipeline together with the time at
     which its source grab() call returned (perf_counter, seconds) and the ZED
-    image capture time (Jetson system clock, nanoseconds since the epoch)."""
+    image capture time (Jetson system clock, nanoseconds since the epoch).
+    mask is the person mask of a depth frame, or None."""
 
-    __slots__ = ("data", "t_grab", "capture_ns")
+    __slots__ = ("data", "t_grab", "capture_ns", "mask")
 
-    def __init__(self, data, t_grab, capture_ns):
+    def __init__(self, data, t_grab, capture_ns, mask=None):
         self.data = data
         self.t_grab = t_grab
         self.capture_ns = capture_ns
+        self.mask = mask
 
 
 class DropOldestQueue:
@@ -451,6 +484,7 @@ class PipelineStats:
             "ll_max": 0.0,
             "body_ms": 0.0,
             "body_max": 0.0,
+            "masked": 0,
         }
 
     def add_capture(self, ms):
@@ -460,7 +494,7 @@ class PipelineStats:
             v["capture_ms"] += ms
             v["capture_max"] = max(v["capture_max"], ms)
 
-    def add_process(self, ms, removed, pixels):
+    def add_process(self, ms, removed, pixels, masked):
         with self._lock:
             v = self._values
             v["processed"] += 1
@@ -468,6 +502,7 @@ class PipelineStats:
             v["process_max"] = max(v["process_max"], ms)
             v["removed"] += removed
             v["pixels"] += pixels
+            v["masked"] += int(masked)
 
     def add_send(self, ms, latency_ms):
         with self._lock:
@@ -509,8 +544,11 @@ class Pipeline:
     in flight, so a pool never runs empty in normal operation.
     """
 
-    def __init__(self, state, height, width, ndi_sender, async_send=False):
+    def __init__(
+        self, state, height, width, ndi_sender, async_send=False, person_mask=False
+    ):
         self.state = state
+        self.person_mask = person_mask
         self.encoder = DepthEncoder(
             height, width, state.depth_min_m * MM_PER_M, state.depth_max_m * MM_PER_M
         )
@@ -524,11 +562,14 @@ class Pipeline:
         self.send_queue = DropOldestQueue(QUEUE_DEPTH)
         self.raw_pool = queue.Queue()
         self.bgra_pool = queue.Queue()
+        self.mask_pool = queue.Queue()
         for _ in range(POOL_SIZE):
             self.raw_pool.put(np.empty((height, width), dtype=np.float32))
             bgra = np.empty((height, width, 4), dtype=np.uint8)
-            bgra[:, :, 3] = 255  # A channel - fully opaque
+            bgra[:, :, 3] = ALPHA_NO_INFORMATION
             self.bgra_pool.put(bgra)
+            if person_mask:
+                self.mask_pool.put(np.empty((height, width), dtype=np.uint8))
         self._threads = []
         self._shape_warning_printed = False
 
@@ -569,11 +610,18 @@ class Pipeline:
 
     # ---- capture side (called from the main thread) ---------------------
 
-    def submit(self, depth_float, t_grab, capture_ns):
+    def _recycle_raw(self, frame):
+        """Returns the buffers of a depth frame to their pools."""
+        self.raw_pool.put(frame.data)
+        if frame.mask is not None:
+            self.mask_pool.put(frame.mask)
+
+    def submit(self, depth_float, t_grab, capture_ns, bodies=None):
         """Copies the SDK depth buffer into a pooled buffer and queues it.
 
         The copy is required because the SDK overwrites its own buffer on the
-        next retrieve call.
+        next retrieve call. bodies is the body data of the same frame and is
+        used only when the person mask is enabled.
         """
         if depth_float.shape != (self.height, self.width):
             if not self._shape_warning_printed:
@@ -588,10 +636,29 @@ class Pipeline:
             self.stats.add_drop("capture")
             return
         np.copyto(buffer, depth_float)
-        dropped = self.raw_queue.put(Frame(buffer, t_grab, capture_ns))
+        mask = None
+        if self.person_mask and bodies is not None:
+            mask = self._build_mask(bodies, capture_ns)
+        dropped = self.raw_queue.put(Frame(buffer, t_grab, capture_ns, mask))
         if dropped is not None:
-            self.raw_pool.put(dropped.data)
+            self._recycle_raw(dropped)
             self.stats.add_drop("process")
+
+    def _build_mask(self, bodies, capture_ns):
+        """Returns a pooled full-size person mask, or None when the SDK has no
+        mask for exactly this frame."""
+        if not bodies.is_new or bodies.timestamp.get_nanoseconds() != capture_ns:
+            return None
+        masked_bodies = [body for body in bodies.body_list if body.mask.is_init()]
+        if not masked_bodies:
+            return None
+        mask = self._acquire(self.mask_pool)
+        if mask is None:
+            return None
+        mask.fill(ALPHA_NO_PERSON)
+        for body in masked_bodies:
+            paint_body_mask(mask, body)
+        return mask
 
     # ---- process stage ----------------------------------------------------
 
@@ -604,18 +671,23 @@ class Pipeline:
             t0 = time.perf_counter()
             bgra = self._acquire(self.bgra_pool)
             if bgra is None:
-                self.raw_pool.put(frame.data)
+                self._recycle_raw(frame)
                 self.stats.add_drop("send")
                 continue
             removed_count = self.encoder.encode(frame.data, bgra)
+            masked = frame.mask is not None
+            if self.person_mask:
+                bgra[:, :, 3] = frame.mask if masked else ALPHA_NO_INFORMATION
             t1 = time.perf_counter()
 
-            self.raw_pool.put(frame.data)
+            self._recycle_raw(frame)
             dropped = self.send_queue.put(Frame(bgra, frame.t_grab, frame.capture_ns))
             if dropped is not None:
                 self.bgra_pool.put(dropped.data)
                 self.stats.add_drop("send")
-            self.stats.add_process((t1 - t0) * 1000.0, removed_count, frame.data.size)
+            self.stats.add_process(
+                (t1 - t0) * 1000.0, removed_count, frame.data.size, masked
+            )
 
     # ---- send stage -------------------------------------------------------
 
@@ -664,12 +736,32 @@ class Pipeline:
                     pass
 
 
-def format_timing(snapshot, elapsed_s, state):
+def paint_body_mask(target, body):
+    """Writes the mask of one body into a full-size mask. The SDK returns the
+    mask of the 2D bounding box only; the part outside the image is cut off."""
+    source = body.mask.get_data()
+    corner = np.asarray(body.bounding_box_2d)[0]  # top left corner, in pixels
+    left, top = int(corner[0]), int(corner[1])
+    x0, y0 = max(left, 0), max(top, 0)
+    x1 = min(left + source.shape[1], target.shape[1])
+    y1 = min(top + source.shape[0], target.shape[0])
+    if x1 <= x0 or y1 <= y0:
+        return
+    part = source[y0 - top : y1 - top, x0 - left : x1 - left]
+    # Boxes of two persons can overlap, so earlier persons are kept.
+    region = target[y0:y1, x0:x1]
+    region[part > 0] = ALPHA_PERSON
+
+
+def format_timing(snapshot, elapsed_s, state, person_mask):
     """Builds one timing log line from a statistics snapshot."""
     captured = max(snapshot["captured"], 1)
     processed = max(snapshot["processed"], 1)
     sent = max(snapshot["sent"], 1)
     pixels = max(snapshot["pixels"], 1)
+    mask_text = (
+        f" | mask {100.0 * snapshot['masked'] / processed:.0f}%" if person_mask else ""
+    )
     return (
         f"[TIMING] {'BYPASS ' if state.bypass else 'REFINED'} "
         f"capture {snapshot['captured'] / elapsed_s:4.1f} fps | "
@@ -684,6 +776,7 @@ def format_timing(snapshot, elapsed_s, state):
         f"{snapshot['ll_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['ll_max']:4.1f} ms | "
         f"body {snapshot['ll_body_packets'] / elapsed_s:4.1f}/s "
         f"{snapshot['body_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['body_max']:4.1f} ms"
+        f"{mask_text}"
     )
 
 
@@ -705,6 +798,7 @@ class RigConfig:
         init = data.get("InitParameters", {})
         tracking = data.get("PositionalTrackingParameters", {})
         bodies = data.get("BodyTrackingParameters", {})
+        scene_snapshot = data.get("SceneSnapshotParameters", {})
 
         self.path = path
         self.connection_type = str(streaming.get("connection_type", "UNICAST")).upper()
@@ -724,6 +818,10 @@ class RigConfig:
         )
         self.grab_compute_capping_fps = float(init.get("grab_compute_capping_fps", 0))
 
+        # Set explicitly, because the SDK default can change between versions.
+        self.tracking_mode = _enum_from_name(
+            sl.POSITIONAL_TRACKING_MODE, tracking.get("mode", "GEN_1"), "mode"
+        )
         self.set_as_static = bool(tracking.get("set_as_static", False))
         self.set_floor_as_origin = bool(tracking.get("set_floor_as_origin", False))
         self.enable_pose_smoothing = bool(tracking.get("enable_pose_smoothing", False))
@@ -747,6 +845,13 @@ class RigConfig:
         self.allow_reduced_precision_inference = bool(
             bodies.get("allow_reduced_precision_inference", False)
         )
+        # The mask comes from the body model, so it needs body tracking.
+        self.enable_segmentation = self.send_bodies and bool(
+            bodies.get("enable_segmentation", False)
+        )
+
+        self.snapshot_enabled = bool(scene_snapshot.get("enabled", True))
+        self.snapshot_port = int(scene_snapshot.get("port", DEFAULT_SNAPSHOT_PORT))
 
 
 def _enum_from_name(enum_type, name, field):
@@ -858,9 +963,15 @@ class LiveLinkSender:
             )
         return sent
 
-    def _camera_packet(self, frame_id, capture_ns, pose):
+    def read_pose(self, pose):
+        """Returns the camera position (millimetres) and orientation
+        (quaternion x, y, z, w) as lists."""
         translation = _clean(pose.get_translation(self._translation).get())
         orientation = _clean(pose.get_orientation(self._orientation).get())
+        return translation, orientation
+
+    def _camera_packet(self, frame_id, capture_ns, pose):
+        translation, orientation = self.read_pose(pose)
         return {
             "serial_number": self.serial_number,
             "frame_id": frame_id,
@@ -934,6 +1045,7 @@ def enable_tracking(zed, config):
     """Enables positional tracking (required by body tracking) and, when body
     packets are requested, body tracking. Returns an error string or None."""
     tracking_params = sl.PositionalTrackingParameters()
+    tracking_params.mode = config.tracking_mode
     tracking_params.set_floor_as_origin = config.set_floor_as_origin
     tracking_params.set_as_static = config.set_as_static
     tracking_params.enable_pose_smoothing = config.enable_pose_smoothing
@@ -947,6 +1059,7 @@ def enable_tracking(zed, config):
         body_params = sl.BodyTrackingParameters()
         body_params.enable_tracking = True
         body_params.enable_body_fitting = True
+        body_params.enable_segmentation = config.enable_segmentation
         body_params.body_format = config.body_format
         body_params.detection_model = config.detection_model
         body_params.max_range = config.max_range
@@ -961,6 +1074,27 @@ def enable_tracking(zed, config):
         if err != sl.ERROR_CODE.SUCCESS:
             return f"body tracking: {err}"
     return None
+
+
+def start_scene_snapshot(zed, config):
+    """Starts the depth snapshot service. Returns None when it is switched off
+    or cannot start: the snapshot is an extra service and never stops the rig."""
+    if not config.snapshot_enabled:
+        return None
+    if not config.send_camera_pose:
+        print("[WARN] Depth snapshots need the camera pose (send_camera_pose).")
+        return None
+    camera = zed.get_camera_information().camera_configuration
+    left = camera.calibration_parameters.left_cam
+    try:
+        service = SceneSnapshot(
+            left.fx, left.fy, left.cx, left.cy, port=config.snapshot_port
+        )
+    except OSError as error:
+        print(f"[WARN] Depth snapshots are not available: {error}")
+        return None
+    print(f"[SNAPSHOT] Depth snapshots available on TCP port {config.snapshot_port}")
+    return service
 
 
 def main():
@@ -1029,6 +1163,10 @@ def main():
         f"camera pose {'on' if config.send_camera_pose else 'off'} | "
         f"bodies {'on' if config.send_bodies else 'off'}"
     )
+    print(
+        f" [TRACKING]    mode {config.tracking_mode} | "
+        f"person mask {'on' if config.enable_segmentation else 'off'}"
+    )
     print(" [NDI ACTIVE]  Depth texture broadcasting as 'ZED_Depth_Stream'")
     print("               NDI timecode = ZED capture time (100 ns units)")
     print(
@@ -1072,6 +1210,7 @@ def main():
     depth_measure = sl.Mat()
 
     pipeline = None
+    snapshot_service = None
     frame_id = 0
     try:
         # The first frame fixes the buffer size used by the pipeline pools.
@@ -1093,8 +1232,17 @@ def main():
         if median_depth is not None:
             print(f"[CHECK] First frame median depth: {median_depth / MM_PER_M:.2f} m")
 
-        pipeline = Pipeline(state, height, width, ndi_sender, args.async_send)
+        pipeline = Pipeline(
+            state,
+            height,
+            width,
+            ndi_sender,
+            async_send=args.async_send,
+            person_mask=config.enable_segmentation,
+        )
         pipeline.start()
+
+        snapshot_service = start_scene_snapshot(zed, config)
 
         window_start = time.perf_counter()
         while not pipeline.stop_event.is_set():
@@ -1123,9 +1271,12 @@ def main():
             #   3. bodies       - retrieve_bodies() waits for the body model to
             #                     finish this frame, which can take longer than
             #                     one camera frame, so it runs last.
+            # With the person mask enabled, the depth map is queued after the
+            # bodies, because it carries the mask of the same frame.
             # Packet order does not matter to the Unreal Engine plugin.
+            tracking_state = None
             if pose is not None:
-                zed.get_position(pose, sl.REFERENCE_FRAME.WORLD)
+                tracking_state = zed.get_position(pose, sl.REFERENCE_FRAME.WORLD)
             camera_packets = livelink.send_camera(frame_id, capture_ns, pose)
             t_camera = time.perf_counter()
 
@@ -1135,13 +1286,24 @@ def main():
             # get_data() returns a numpy array of shape (H, W) with dtype float32.
             depth_float = depth_measure.get_data()
 
-            pipeline.submit(depth_float, t_grab, capture_ns)
+            if not config.enable_segmentation:
+                pipeline.submit(depth_float, t_grab, capture_ns)
+            if (
+                snapshot_service is not None
+                and snapshot_service.wanted
+                and tracking_state == sl.POSITIONAL_TRACKING_STATE.OK
+            ):
+                snapshot_service.add(
+                    depth_float, *livelink.read_pose(pose), capture_ns
+                )
             t_depth = time.perf_counter()
 
             body_packets = 0
             if bodies is not None:
                 zed.retrieve_bodies(bodies, body_runtime)
                 body_packets = livelink.send_body_packets(frame_id, bodies)
+            if config.enable_segmentation:
+                pipeline.submit(depth_float, t_grab, capture_ns, bodies)
             frame_id += 1
             t1 = time.perf_counter()
             pipeline.stats.add_livelink(
@@ -1154,13 +1316,15 @@ def main():
 
             elapsed = t1 - window_start
             if elapsed >= TIMING_INTERVAL_S:
-                snapshot = pipeline.stats.snapshot_and_reset()
-                print(format_timing(snapshot, elapsed, state))
+                stats = pipeline.stats.snapshot_and_reset()
+                print(format_timing(stats, elapsed, state, config.enable_segmentation))
                 window_start = time.perf_counter()
 
     except KeyboardInterrupt:
         pass
     finally:
+        if snapshot_service is not None:
+            snapshot_service.close()
         if pipeline is not None:
             pipeline.shutdown()
         ndi.send_destroy(ndi_sender)
