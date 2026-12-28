@@ -159,18 +159,16 @@ With the default range, one code step is 5.5 m / 235 = **23 mm**. This is the fi
 
 ### Install the rig software
 
-`start_rig.sh` expects the live files together in `~/VP_Sys_launcher`:
+The rig runs directly from the clone:
 
 ```bash
 git clone https://github.com/Muhannad7794/XR_System_rig.git
 cd XR_System_rig
-mkdir -p ~/VP_Sys_launcher
-cp multi_arch/* start_rig.sh ~/VP_Sys_launcher/
 ```
 
-Then set `ip` in `~/VP_Sys_launcher/ZEDLiveLinkConfig.json` to the address of the workstation.
+Then set `ip` in `multi_arch/ZEDLiveLinkConfig.json` to the address of the workstation.
 
-> Changes made in the clone take effect only after the files have been copied again.
+> `start_rig.sh` finds the files relative to its own location, so the clone can be placed in any folder. Changes take effect at the next start.
 
 ---
 
@@ -180,12 +178,12 @@ Connect to the Jetson and start both programs:
 
 ```bash
 ssh <user>@<jetson-ip>
-bash ~/VP_Sys_launcher/start_rig.sh
+~/XR_System_rig/start_rig.sh
 ```
 
 The script sets the Jetson to its highest performance mode, stops earlier rig processes and opens a `tmux` window: streamer above, clock responder below.
 
-> `start_rig.sh` ends **every** Python 3 program of the current user, not only the rig's. Finish recordings and tests first.
+> `start_rig.sh` stops only an earlier streamer and clock responder. End recordings and frame gap tests first, because only one program can use the camera.
 
 The first start with a new ZED SDK version or body model can take several minutes, because the SDK downloads and optimises its AI models.
 
@@ -380,7 +378,7 @@ Results are written to `diagnostics/grab_test_logs/`: a JSON summary and a CSV w
 | Occlusion at the wrong distance                  | `DepthMin` and `DepthMax` in Unreal Engine match the values the streamer prints                                                            |
 | Tracking delay varies strongly                   | Wi-Fi. On a busy 2.4 GHz band the clock exchange averaged 12 to 50 ms per round trip with time-outs; use 5 GHz                             |
 | Frame rate below 30 fps with a person in view    | `detection_model` is not set to `HUMAN_BODY_FAST`                                                                                          |
-| Code changes have no effect                      | The files were not copied to `~/VP_Sys_launcher`                                                                                           |
+| Code changes have no effect                      | The rig was not restarted: run `start_rig.sh` again                                                                                           |
 
 ---
 
