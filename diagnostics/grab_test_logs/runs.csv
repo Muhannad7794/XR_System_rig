@@ -1,7 +1,0 @@
-started,label,sdk,load,exposure,duration_s,frames,gaps,gaps_per_minute,missing_frames,longest_interval_ms,failed_grabs
-2026-12-28T13:37:22,check,5.2.3,none,auto,10.0,298,2,11.96,3,100.499,0
-2026-12-28T13:39:32,sdk52,5.2.3,none,auto,180.0,5383,0,0.0,0,33.704,0
-2026-12-28T13:42:35,sdk52,5.2.3,none,auto,180.1,5384,0,0.0,0,33.685,0
-2026-12-28T13:45:38,sdk52,5.2.3,none,30,180.0,5382,1,0.33,1,69.358,0
-2026-12-28T13:48:41,sdk52,5.2.3,tracking,auto,180.0,5376,3,1.0,6,100.396,0
-2026-12-28T14:25:16,sdk52_handheld,5.2.3,tracking,auto,180.0,5376,3,1.0,6,100.365,02026-12-29T16:05:14,fault_camera_only,5.2.3,none,auto,180.0,5378,4,1.33,5,100.35,0
