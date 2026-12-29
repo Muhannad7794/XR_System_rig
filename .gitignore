@@ -7,3 +7,6 @@ __pycache__/
 diagnostics/grab_test_logs/*_frames.csv
 # log files of the rig software
 logs/
+
+diagnostics/grab_test_logs/
+logs/
