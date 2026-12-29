@@ -141,29 +141,35 @@ Console commands (type the command and press Enter in the streamer terminal)
     c <0-100>  Set the confidence threshold while running.
     h          Print this list.
 
-Timing log (every TIMING_INTERVAL_S seconds)
---------------------------------------------
-    capture / sent   Frames per second leaving the camera loop and the NDI
-                     sender. "sent" is the rate seen by the compositor.
-    dropped a/b      Frames discarded before the process stage (a) and
-                     before the send stage (b). Non-zero values mean a stage
-                     is slower than the camera rate.
-    grab+retrieve, process, send
-                     Mean/maximum duration of each stage in milliseconds.
-    latency          Mean/maximum time from the end of grab() to the end of
-                     the NDI send for the same frame, in milliseconds.
-    no-data          Share of pixels written as CODE_INVALID.
-    camera           Camera pose packets per second, and mean/maximum time
-                     from the end of grab() until the packet is sent, in ms.
-    body             Body packets per second, and mean/maximum time spent
-                     waiting for and sending the body data of one frame, in ms.
-    mask             Share of the depth frames that carry a person mask. Shown
+Status line (every STATUS_INTERVAL_S seconds)
+---------------------------------------------
+    camera           Frames per second received from the camera, how many frames
+                     were lost before they reached this program, and the longest
+                     time between the capture of two consecutive frames (33 ms
+                     is normal at 30 fps).
+    depth sent       Depth frames per second sent to the renderer, and the mean
+                     age of the image at that moment.
+    skipped          Depth frames given up by this program because a stage was
+                     too slow. Shown only when it happens.
+    camera poses     Tracking packets per second. "TRACKING LOST" is shown when
+                     the camera did not know its position in some frames.
+    people           Largest number of people tracked at the same time.
+    no depth         Share of pixels without a usable depth value.
+    person mask      Share of the depth frames that carry a person mask. Shown
                      only while segmentation is on.
+
+Log files
+---------
+Every run writes one row per frame to logs/<run>/frames.csv, and temperatures and
+power once per second to system.csv (see run_log.py and the README). Rows are
+written by separate threads, so the logs do not delay a frame. --no-log switches
+them off.
 """
 
 import argparse
 import collections
 import json
+import math
 import os
 import queue
 import select
@@ -177,6 +183,14 @@ import numpy as np
 import pyzed.sl as sl
 import NDIlib as ndi
 
+from run_log import (
+    CsvLog,
+    SystemLog,
+    create_run_folder,
+    time_text,
+    write_kernel_messages,
+    write_settings,
+)
 from scene_snapshot import DEFAULT_PORT as DEFAULT_SNAPSHOT_PORT
 from scene_snapshot import SceneSnapshot
 
@@ -214,8 +228,44 @@ SDK_DEFAULT_CONFIDENCE = 95
 # Defaults for the refinement stages.
 DEFAULT_CONFIDENCE = 50
 
-# Interval between timing log lines, in seconds.
-TIMING_INTERVAL_S = 5.0
+# Interval between two status lines, in seconds.
+STATUS_INTERVAL_S = 5.0
+
+# An interval between two captures above this many frame periods means that at
+# least one frame was lost.
+LOST_FRAME_FACTOR = 1.5
+
+# Waiting time before a frame is written to the log, in seconds. By then, the
+# depth map of the frame has been sent.
+LOG_DELAY_S = 1.0
+
+# Columns of frames.csv, in this order. Described in the README.
+FRAME_COLUMNS = [
+    "capture_time",
+    "seconds_since_start",
+    "frame_number",
+    "time_since_previous_capture_ms",
+    "frames_lost_before_this_one",
+    "frames_lost_total_counted_by_zed_sdk",
+    "failed_camera_reads_before_this_one",
+    "last_camera_read_error",
+    "wait_for_frame_and_depth_calculation_ms",
+    "image_age_when_received_ms",
+    "image_age_when_camera_pose_sent_ms",
+    "image_age_when_depth_sent_ms",
+    "depth_encoding_duration_ms",
+    "depth_sending_duration_ms",
+    "body_tracking_duration_ms",
+    "depth_frame_result",
+    "pixels_without_depth_percent",
+    "people_tracked",
+    "camera_tracking_state",
+    "camera_position_x_mm",
+    "camera_position_y_mm",
+    "camera_position_z_mm",
+    "camera_movement_since_previous_frame_mm",
+    "camera_rotation_since_previous_frame_degrees",
+]
 
 # Pipeline sizing.
 # QUEUE_DEPTH frames may wait between two stages; the oldest is dropped when full.
@@ -316,6 +366,15 @@ def parse_arguments():
             "Default: synchronous send."
         ),
     )
+    parser.add_argument(
+        "--log-dir",
+        default=None,
+        help=(
+            "Folder for the log files of this run. Default: a new folder with "
+            "date and time below logs/ in the repository."
+        ),
+    )
+    parser.add_argument("--no-log", action="store_true", help="Write no log files.")
     args = parser.parse_args()
     if not 0 <= args.confidence <= 100:
         parser.error("--confidence must be in the range 0-100")
@@ -405,16 +464,16 @@ def poll_console():
 
 
 class Frame:
-    """A buffer travelling through the pipeline together with the time at
-    which its source grab() call returned (perf_counter, seconds) and the ZED
-    image capture time (Jetson system clock, nanoseconds since the epoch).
-    mask is the person mask of a depth frame, or None."""
+    """A buffer travelling through the pipeline together with the ZED image
+    capture time (Jetson system clock, nanoseconds since the epoch).
+    row is the log entry of the frame. mask is the person mask of a depth frame,
+    or None."""
 
-    __slots__ = ("data", "t_grab", "capture_ns", "mask")
+    __slots__ = ("data", "row", "capture_ns", "mask")
 
-    def __init__(self, data, t_grab, capture_ns, mask=None):
+    def __init__(self, data, row, capture_ns, mask=None):
         self.data = data
-        self.t_grab = t_grab
+        self.row = row
         self.capture_ns = capture_ns
         self.mask = mask
 
@@ -450,9 +509,14 @@ class DropOldestQueue:
             return None
 
 
+def age_ms(capture_ns):
+    """Time since the capture of an image, in milliseconds."""
+    return (time.time_ns() - capture_ns) / 1e6
+
+
 class PipelineStats:
-    """Counters shared by the pipeline threads, read and reset by the
-    capture thread once per timing interval."""
+    """Counters for the status line, shared by the pipeline threads. Read and
+    reset by the capture thread once per interval."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -462,71 +526,47 @@ class PipelineStats:
     def _empty():
         return {
             "captured": 0,
-            "sent": 0,
-            "dropped_capture": 0,
-            "dropped_process": 0,
-            "dropped_send": 0,
-            "capture_ms": 0.0,
-            "capture_max": 0.0,
-            "process_ms": 0.0,
-            "process_max": 0.0,
-            "processed": 0,
-            "send_ms": 0.0,
-            "send_max": 0.0,
-            "latency_ms": 0.0,
-            "latency_max": 0.0,
-            "removed": 0,
+            "lost": 0,
+            "longest_gap_ms": 0.0,
+            "poses_sent": 0,
+            "frames_without_tracking": 0,
+            "people": 0,
+            "encoded": 0,
             "pixels": 0,
-            "ll_packets": 0,
-            "ll_body_packets": 0,
-            "ll_frames": 0,
-            "ll_ms": 0.0,
-            "ll_max": 0.0,
-            "body_ms": 0.0,
-            "body_max": 0.0,
+            "pixels_without_depth": 0,
             "masked": 0,
+            "sent": 0,
+            "sent_age_ms": 0.0,
+            "skipped": 0,
         }
 
-    def add_capture(self, ms):
+    def add_capture(self, lost, gap_ms, poses_sent, tracking_ok, people):
         with self._lock:
             v = self._values
             v["captured"] += 1
-            v["capture_ms"] += ms
-            v["capture_max"] = max(v["capture_max"], ms)
+            v["lost"] += lost
+            v["longest_gap_ms"] = max(v["longest_gap_ms"], gap_ms)
+            v["poses_sent"] += poses_sent
+            v["frames_without_tracking"] += int(not tracking_ok)
+            v["people"] = max(v["people"], people)
 
-    def add_process(self, ms, removed, pixels, masked):
+    def add_encoded(self, pixels_without_depth, pixels, masked):
         with self._lock:
             v = self._values
-            v["processed"] += 1
-            v["process_ms"] += ms
-            v["process_max"] = max(v["process_max"], ms)
-            v["removed"] += removed
+            v["encoded"] += 1
+            v["pixels_without_depth"] += pixels_without_depth
             v["pixels"] += pixels
             v["masked"] += int(masked)
 
-    def add_send(self, ms, latency_ms):
+    def add_sent(self, image_age_ms):
         with self._lock:
             v = self._values
             v["sent"] += 1
-            v["send_ms"] += ms
-            v["send_max"] = max(v["send_max"], ms)
-            v["latency_ms"] += latency_ms
-            v["latency_max"] = max(v["latency_max"], latency_ms)
+            v["sent_age_ms"] += image_age_ms
 
-    def add_livelink(self, camera_ms, body_ms, camera_packets, body_packets):
+    def add_skipped(self):
         with self._lock:
-            v = self._values
-            v["ll_frames"] += 1
-            v["ll_packets"] += camera_packets
-            v["ll_body_packets"] += body_packets
-            v["ll_ms"] += camera_ms
-            v["ll_max"] = max(v["ll_max"], camera_ms)
-            v["body_ms"] += body_ms
-            v["body_max"] = max(v["body_max"], body_ms)
-
-    def add_drop(self, stage):
-        with self._lock:
-            self._values["dropped_" + stage] += 1
+            self._values["skipped"] += 1
 
     def snapshot_and_reset(self):
         with self._lock:
@@ -616,7 +656,12 @@ class Pipeline:
         if frame.mask is not None:
             self.mask_pool.put(frame.mask)
 
-    def submit(self, depth_float, t_grab, capture_ns, bodies=None):
+    def _skip(self, row, stage):
+        """Notes that a depth frame was given up before the named stage."""
+        row["depth_frame_result"] = f"skipped before {stage}"
+        self.stats.add_skipped()
+
+    def submit(self, depth_float, row, capture_ns, bodies=None):
         """Copies the SDK depth buffer into a pooled buffer and queues it.
 
         The copy is required because the SDK overwrites its own buffer on the
@@ -633,16 +678,16 @@ class Pipeline:
             return
         buffer = self._acquire(self.raw_pool)
         if buffer is None:
-            self.stats.add_drop("capture")
+            self._skip(row, "copying")
             return
         np.copyto(buffer, depth_float)
         mask = None
         if self.person_mask and bodies is not None:
             mask = self._build_mask(bodies, capture_ns)
-        dropped = self.raw_queue.put(Frame(buffer, t_grab, capture_ns, mask))
+        dropped = self.raw_queue.put(Frame(buffer, row, capture_ns, mask))
         if dropped is not None:
             self._recycle_raw(dropped)
-            self.stats.add_drop("process")
+            self._skip(dropped.row, "encoding")
 
     def _build_mask(self, bodies, capture_ns):
         """Returns a pooled full-size person mask, or None when the SDK has no
@@ -672,22 +717,25 @@ class Pipeline:
             bgra = self._acquire(self.bgra_pool)
             if bgra is None:
                 self._recycle_raw(frame)
-                self.stats.add_drop("send")
+                self._skip(frame.row, "encoding")
                 continue
             removed_count = self.encoder.encode(frame.data, bgra)
             masked = frame.mask is not None
             if self.person_mask:
                 bgra[:, :, 3] = frame.mask if masked else ALPHA_NO_INFORMATION
             t1 = time.perf_counter()
+            pixels = frame.data.size
+            frame.row["depth_encoding_duration_ms"] = round((t1 - t0) * 1000.0, 1)
+            frame.row["pixels_without_depth_percent"] = round(
+                100.0 * removed_count / pixels, 2
+            )
+            self.stats.add_encoded(removed_count, pixels, masked)
 
             self._recycle_raw(frame)
-            dropped = self.send_queue.put(Frame(bgra, frame.t_grab, frame.capture_ns))
+            dropped = self.send_queue.put(Frame(bgra, frame.row, frame.capture_ns))
             if dropped is not None:
                 self.bgra_pool.put(dropped.data)
-                self.stats.add_drop("send")
-            self.stats.add_process(
-                (t1 - t0) * 1000.0, removed_count, frame.data.size, masked
-            )
+                self._skip(dropped.row, "sending")
 
     # ---- send stage -------------------------------------------------------
 
@@ -726,7 +774,11 @@ class Pipeline:
                     self.bgra_pool.put(frame.data)
                 t1 = time.perf_counter()
 
-                self.stats.add_send((t1 - t0) * 1000.0, (t1 - frame.t_grab) * 1000.0)
+                image_age_ms = age_ms(frame.capture_ns)
+                frame.row["depth_sending_duration_ms"] = round((t1 - t0) * 1000.0, 1)
+                frame.row["image_age_when_depth_sent_ms"] = round(image_age_ms, 1)
+                frame.row["depth_frame_result"] = "sent"
+                self.stats.add_sent(image_age_ms)
         finally:
             if self.async_send:
                 # A null frame flushes the asynchronous send so NDI releases the buffer.
@@ -753,31 +805,82 @@ def paint_body_mask(target, body):
     region[part > 0] = ALPHA_PERSON
 
 
-def format_timing(snapshot, elapsed_s, state, person_mask):
-    """Builds one timing log line from a statistics snapshot."""
-    captured = max(snapshot["captured"], 1)
-    processed = max(snapshot["processed"], 1)
-    sent = max(snapshot["sent"], 1)
-    pixels = max(snapshot["pixels"], 1)
-    mask_text = (
-        f" | mask {100.0 * snapshot['masked'] / processed:.0f}%" if person_mask else ""
+def format_status(snapshot, elapsed_s, state, person_mask):
+    """Builds one status line from a statistics snapshot."""
+    parts = [
+        time.strftime("%H:%M:%S") + (" (bypass)" if state.bypass else ""),
+        f"camera {snapshot['captured'] / elapsed_s:.1f} fps, "
+        f"{snapshot['lost']} frames lost, longest gap {snapshot['longest_gap_ms']:.0f} ms",
+        f"depth sent {snapshot['sent'] / elapsed_s:.1f} fps, "
+        f"{snapshot['sent_age_ms'] / max(snapshot['sent'], 1):.0f} ms after capture",
+    ]
+    if snapshot["skipped"]:
+        parts.append(f"{snapshot['skipped']} depth frames SKIPPED")
+    parts.append(f"camera poses {snapshot['poses_sent'] / elapsed_s:.1f}/s")
+    if snapshot["frames_without_tracking"]:
+        parts.append(f"TRACKING LOST in {snapshot['frames_without_tracking']} frames")
+    parts.append(f"people {snapshot['people']}")
+    parts.append(
+        f"no depth {100.0 * snapshot['pixels_without_depth'] / max(snapshot['pixels'], 1):.1f}%"
     )
-    return (
-        f"[TIMING] {'BYPASS ' if state.bypass else 'REFINED'} "
-        f"capture {snapshot['captured'] / elapsed_s:4.1f} fps | "
-        f"sent {snapshot['sent'] / elapsed_s:4.1f} fps | "
-        f"dropped {snapshot['dropped_process']}/{snapshot['dropped_send']} | "
-        f"grab+retrieve {snapshot['capture_ms'] / captured:5.1f}/{snapshot['capture_max']:5.1f} ms | "
-        f"process {snapshot['process_ms'] / processed:5.1f}/{snapshot['process_max']:5.1f} ms | "
-        f"send {snapshot['send_ms'] / sent:5.1f}/{snapshot['send_max']:5.1f} ms | "
-        f"latency {snapshot['latency_ms'] / sent:5.1f}/{snapshot['latency_max']:5.1f} ms | "
-        f"no-data {100.0 * snapshot['removed'] / pixels:5.2f}% | "
-        f"camera {snapshot['ll_packets'] / elapsed_s:4.1f}/s "
-        f"{snapshot['ll_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['ll_max']:4.1f} ms | "
-        f"body {snapshot['ll_body_packets'] / elapsed_s:4.1f}/s "
-        f"{snapshot['body_ms'] / max(snapshot['ll_frames'], 1):4.1f}/{snapshot['body_max']:4.1f} ms"
-        f"{mask_text}"
-    )
+    if person_mask:
+        parts.append(
+            f"person mask {100.0 * snapshot['masked'] / max(snapshot['encoded'], 1):.0f}%"
+        )
+    return " | ".join(parts)
+
+
+class FrameLog:
+    """Creates the log entry of each frame and writes it to frames.csv."""
+
+    def __init__(self, folder, fps):
+        self._csv = CsvLog(folder, "frames.csv", FRAME_COLUMNS, delay_s=LOG_DELAY_S)
+        self._period_ms = 1000.0 / fps
+        self._first_ns = None
+        self._previous_ns = None
+        self._previous_pose = None
+
+    def start_row(self, frame_number, capture_ns):
+        """Returns (row, lost frames, time since the previous capture in ms)."""
+        if self._first_ns is None:
+            self._first_ns = capture_ns
+        gap_ms, lost = 0.0, 0
+        row = {
+            "capture_time": time_text(capture_ns),
+            "seconds_since_start": round((capture_ns - self._first_ns) / 1e9, 3),
+            "frame_number": frame_number,
+            "depth_frame_result": "not sent",
+        }
+        if self._previous_ns is not None:
+            gap_ms = (capture_ns - self._previous_ns) / 1e6
+            if gap_ms > LOST_FRAME_FACTOR * self._period_ms:
+                lost = round(gap_ms / self._period_ms) - 1
+            row["time_since_previous_capture_ms"] = round(gap_ms, 1)
+        row["frames_lost_before_this_one"] = lost
+        self._previous_ns = capture_ns
+        return row, lost, gap_ms
+
+    def add_pose(self, row, pose):
+        """pose: position in millimetres and orientation as quaternion."""
+        position, orientation = pose
+        for axis, value in zip("xyz", position):
+            row[f"camera_position_{axis}_mm"] = round(value, 2)
+        if self._previous_pose is not None:
+            last_position, last_orientation = self._previous_pose
+            row["camera_movement_since_previous_frame_mm"] = round(
+                math.dist(position, last_position), 2
+            )
+            cosine = abs(sum(a * b for a, b in zip(orientation, last_orientation)))
+            row["camera_rotation_since_previous_frame_degrees"] = round(
+                math.degrees(2.0 * math.acos(min(cosine, 1.0))), 3
+            )
+        self._previous_pose = pose
+
+    def finish_row(self, row):
+        self._csv.add(row)
+
+    def close(self):
+        self._csv.close()
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +904,7 @@ class RigConfig:
         scene_snapshot = data.get("SceneSnapshotParameters", {})
 
         self.path = path
+        self.data = data
         self.connection_type = str(streaming.get("connection_type", "UNICAST")).upper()
         self.udp_ip = str(streaming.get("ip", "127.0.0.1"))
         self.udp_port = int(streaming.get("port", 2000))
@@ -927,6 +1031,7 @@ class LiveLinkSender:
             self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
         self._translation = sl.Translation()
         self._orientation = sl.Orientation()
+        self.last_pose = None  # position and orientation of the last camera packet
 
     def close(self):
         self.socket.close()
@@ -971,7 +1076,7 @@ class LiveLinkSender:
         return translation, orientation
 
     def _camera_packet(self, frame_id, capture_ns, pose):
-        translation, orientation = self.read_pose(pose)
+        translation, orientation = self.last_pose = self.read_pose(pose)
         return {
             "serial_number": self.serial_number,
             "frame_id": frame_id,
@@ -1209,6 +1314,23 @@ def main():
     # the threshold) are set to NaN in this buffer.
     depth_measure = sl.Mat()
 
+    run_started = time.time()
+    folder = None if args.no_log else create_run_folder(args.log_dir)
+    write_settings(
+        folder,
+        {
+            "started": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+            "zed_sdk_version": str(sl.Camera.get_sdk_version()),
+            "camera_serial_number": serial_number,
+            "command_line": vars(args),
+            "rig_configuration": config.data,
+        },
+    )
+    frame_log = FrameLog(folder, config.fps)
+    system_log = SystemLog(folder)
+    if folder is not None:
+        print(f"[LOG] {folder}")
+
     pipeline = None
     snapshot_service = None
     frame_id = 0
@@ -1244,6 +1366,9 @@ def main():
 
         snapshot_service = start_scene_snapshot(zed, config)
 
+        failed_reads = 0
+        last_read_error = ""
+        read_start = None
         window_start = time.perf_counter()
         while not pipeline.stop_event.is_set():
             command = poll_console()
@@ -1254,15 +1379,26 @@ def main():
             # active value is written to the runtime parameters on every frame.
             runtime.confidence_threshold = state.active_confidence()
 
-            t0 = time.perf_counter()
-            if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
+            if read_start is None:
+                read_start = time.perf_counter()
+            error = zed.grab(runtime)
+            if error != sl.ERROR_CODE.SUCCESS:
+                failed_reads += 1
+                last_read_error = str(error)
                 time.sleep(0.002)
                 continue
-            t_grab = time.perf_counter()
+            read_ms = (time.perf_counter() - read_start) * 1000.0
+            read_start = None
 
             # Capture time of this frame, shared by the LiveLink packets and
             # the NDI depth frame.
             capture_ns = zed.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
+            row, lost, gap_ms = frame_log.start_row(frame_id, capture_ns)
+            row["image_age_when_received_ms"] = round(age_ms(capture_ns), 1)
+            row["wait_for_frame_and_depth_calculation_ms"] = round(read_ms, 1)
+            row["failed_camera_reads_before_this_one"] = failed_reads
+            row["last_camera_read_error"] = last_read_error
+            failed_reads, last_read_error = 0, ""
 
             # Outputs are produced in order of priority, so that a slow stage
             # never delays a more important one:
@@ -1277,8 +1413,8 @@ def main():
             tracking_state = None
             if pose is not None:
                 tracking_state = zed.get_position(pose, sl.REFERENCE_FRAME.WORLD)
-            camera_packets = livelink.send_camera(frame_id, capture_ns, pose)
-            t_camera = time.perf_counter()
+            poses_sent = livelink.send_camera(frame_id, capture_ns, pose)
+            row["image_age_when_camera_pose_sent_ms"] = round(age_ms(capture_ns), 1)
 
             # Retrieve the raw float depth buffer in millimetres per pixel.
             zed.retrieve_measure(depth_measure, sl.MEASURE.DEPTH)
@@ -1287,7 +1423,7 @@ def main():
             depth_float = depth_measure.get_data()
 
             if not config.enable_segmentation:
-                pipeline.submit(depth_float, t_grab, capture_ns)
+                pipeline.submit(depth_float, row, capture_ns)
             if (
                 snapshot_service is not None
                 and snapshot_service.wanted
@@ -1296,29 +1432,36 @@ def main():
                 snapshot_service.add(
                     depth_float, *livelink.read_pose(pose), capture_ns
                 )
-            t_depth = time.perf_counter()
 
-            body_packets = 0
+            people = 0
             if bodies is not None:
+                body_start = time.perf_counter()
                 zed.retrieve_bodies(bodies, body_runtime)
-                body_packets = livelink.send_body_packets(frame_id, bodies)
+                livelink.send_body_packets(frame_id, bodies)
+                people = len(bodies.body_list)
+                row["body_tracking_duration_ms"] = round(
+                    (time.perf_counter() - body_start) * 1000.0, 1
+                )
             if config.enable_segmentation:
-                pipeline.submit(depth_float, t_grab, capture_ns, bodies)
-            frame_id += 1
-            t1 = time.perf_counter()
-            pipeline.stats.add_livelink(
-                (t_camera - t_grab) * 1000.0,
-                (t1 - t_depth) * 1000.0,
-                camera_packets,
-                body_packets,
-            )
-            pipeline.stats.add_capture((t1 - t0) * 1000.0)
+                pipeline.submit(depth_float, row, capture_ns, bodies)
 
-            elapsed = t1 - window_start
-            if elapsed >= TIMING_INTERVAL_S:
+            # Everything below serves the logs only.
+            tracking_ok = tracking_state in (None, sl.POSITIONAL_TRACKING_STATE.OK)
+            row["people_tracked"] = people
+            row["camera_tracking_state"] = getattr(tracking_state, "name", "off")
+            row["frames_lost_total_counted_by_zed_sdk"] = zed.get_frame_dropped_count()
+            if livelink.last_pose is not None:
+                frame_log.add_pose(row, livelink.last_pose)
+            frame_log.finish_row(row)
+            pipeline.stats.add_capture(lost, gap_ms, poses_sent, tracking_ok, people)
+            frame_id += 1
+
+            now = time.perf_counter()
+            elapsed = now - window_start
+            if elapsed >= STATUS_INTERVAL_S:
                 stats = pipeline.stats.snapshot_and_reset()
-                print(format_timing(stats, elapsed, state, config.enable_segmentation))
-                window_start = time.perf_counter()
+                print(format_status(stats, elapsed, state, config.enable_segmentation))
+                window_start = now
 
     except KeyboardInterrupt:
         pass
@@ -1334,6 +1477,11 @@ def main():
             zed.disable_body_tracking()
         zed.disable_positional_tracking()
         zed.close()
+        frame_log.close()
+        system_log.close()
+        write_kernel_messages(folder, run_started)
+        if folder is not None:
+            print(f"[LOG] Saved in {folder}")
     return 0
 
 

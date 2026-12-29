@@ -5,3 +5,5 @@ calibration_chart.webp
 *.jpg
 __pycache__/
 diagnostics/grab_test_logs/*_frames.csv
+# log files of the rig software
+logs/

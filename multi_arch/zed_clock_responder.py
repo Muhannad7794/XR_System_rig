@@ -36,13 +36,21 @@ ignored.
 
 Usage
 -----
-    python3 zed_clock_responder.py [--port 2001] [--quiet]
+    python3 zed_clock_responder.py [--port 2001] [--quiet] [--log-dir DIR] [--no-log]
+
+Log file
+--------
+Every answered request is one row in logs/<run>/clock_requests.csv (see
+run_log.py and the README). A row is prepared after the reply has been sent, so
+the log does not influence the time measurement.
 """
 
 import argparse
 import socket
 import struct
 import time
+
+from run_log import CsvLog, create_run_folder, time_text
 
 REQUEST_MAGIC = b"ZCS1"
 REPLY_MAGIC = b"ZCR1"
@@ -52,6 +60,19 @@ REQUEST_SIZE = struct.calcsize(REQUEST_FORMAT)
 
 DEFAULT_PORT = 2001
 STATUS_INTERVAL_S = 10.0
+
+# Columns of clock_requests.csv, in this order. Described in the README.
+CLOCK_COLUMNS = [
+    "request_received_time",
+    "workstation_address",
+    "request_number",
+    "requests_missing_before_this_one",
+    "time_since_previous_request_ms",
+    "reply_preparation_microseconds",
+]
+
+# A larger jump of the request number means that the workstation was restarted.
+MAX_MISSING_REQUESTS = 1000
 
 
 def parse_arguments():
@@ -69,6 +90,12 @@ def parse_arguments():
         action="store_true",
         help="Suppress the periodic status line.",
     )
+    parser.add_argument(
+        "--log-dir",
+        default=None,
+        help="Folder for the log file. Default: a new folder below logs/ in the repository.",
+    )
+    parser.add_argument("--no-log", action="store_true", help="Write no log file.")
     return parser.parse_args()
 
 
@@ -86,7 +113,12 @@ def main():
     print(" Press Ctrl+C to stop.")
     print("=======================================================")
 
+    folder = None if args.no_log else create_run_folder(args.log_dir)
+    log = CsvLog(folder, "clock_requests.csv", CLOCK_COLUMNS)
+    previous = {}  # workstation address and port -> (request number, time received)
+
     answered = 0
+    missing_total = 0
     rejected = 0
     clients = set()
     last_status = time.monotonic()
@@ -110,6 +142,23 @@ def main():
                         sock.sendto(reply, address)
                         answered += 1
                         clients.add(address[0])
+
+                        row = {
+                            "request_received_time": time_text(t1_ns),
+                            "workstation_address": address[0],
+                            "request_number": sequence,
+                            "reply_preparation_microseconds": round((t2_ns - t1_ns) / 1e3, 1),
+                        }
+                        if address in previous:
+                            last_sequence, last_ns = previous[address]
+                            missing = sequence - last_sequence - 1
+                            if not 0 <= missing <= MAX_MISSING_REQUESTS:
+                                missing = 0
+                            missing_total += missing
+                            row["requests_missing_before_this_one"] = missing
+                            row["time_since_previous_request_ms"] = round((t1_ns - last_ns) / 1e6, 1)
+                        previous[address] = (sequence, t1_ns)
+                        log.add(row)
                     else:
                         rejected += 1
                 else:
@@ -120,10 +169,12 @@ def main():
                 rate = answered / (now - last_status)
                 client_list = ", ".join(sorted(clients)) if clients else "none"
                 print(
-                    f"[CLOCK] {rate:5.1f} req/s | rejected {rejected} | "
-                    f"clients: {client_list}"
+                    f"{time.strftime('%H:%M:%S')} | time requests answered {rate:.1f}/s, "
+                    f"{missing_total} missing | invalid packets {rejected} | "
+                    f"workstations: {client_list}"
                 )
                 answered = 0
+                missing_total = 0
                 rejected = 0
                 clients.clear()
                 last_status = now
@@ -131,6 +182,7 @@ def main():
         pass
     finally:
         sock.close()
+        log.close()
         print("[CLOCK] Responder stopped.")
 
 

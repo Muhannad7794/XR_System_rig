@@ -22,7 +22,8 @@ This repository holds the software that runs **on the camera rig** of a base-fre
 - [Running the rig](#running-the-rig)
 - [Scene scan for the lighting node](#scene-scan-for-the-lighting-node)
 - [Configuration](#configuration)
-- [Reading the timing log](#reading-the-timing-log)
+- [Reading the status line](#reading-the-status-line)
+- [Log files](#log-files)
 - [Measured performance](#measured-performance)
 - [Recording a calibration dataset](#recording-a-calibration-dataset)
 - [Frame gap test](#frame-gap-test)
@@ -198,6 +199,12 @@ ssh <user>@<jetson-ip>
 
 The script sets the Jetson to its highest performance mode, stops earlier rig processes and opens a `tmux` window: streamer above, clock responder below.
 
+Every run writes its own [log files](#log-files). A label makes a run easy to find again:
+
+```bash
+~/XR_System_rig/start_rig.sh wall_power
+```
+
 > `start_rig.sh` stops only an earlier streamer and clock responder. End recordings and frame gap tests first, because only one program can use the camera.
 
 The first start with a new ZED SDK version or body model can take several minutes, because the SDK downloads and optimises its AI models.
@@ -276,21 +283,67 @@ curl -o scan.npz "http://<jetson-ip>:2002/snapshot?frames=10"
 
 ---
 
-## Reading the timing log
+## Reading the status line
 
-Every five seconds the streamer prints one line. Pairs such as `33.4/36.4` are mean and maximum in milliseconds.
+Every five seconds the streamer prints one line, for example:
 
-| Field             | Meaning                                                                               | Healthy at 30 fps                             |
-| ----------------- | ------------------------------------------------------------------------------------- | --------------------------------------------- |
-| `capture`, `sent` | Frames per second read from the camera, and sent as depth                             | Both close to 30                              |
-| `dropped a/b`     | Depth frames discarded before encoding / before sending                               | `0/0`                                         |
-| `grab+retrieve`   | Whole camera loop, including the wait for the next frame                              | Mean near 33.3; a maximum near 100 is a stall |
-| `process`, `send` | Encoding, and the NDI call                                                            | Each clearly below 33                         |
-| `latency`         | From the end of the grab to the end of the NDI send                                   | About 30                                      |
-| `no-data`         | Share of pixels marked invalid                                                        | Depends on the scene                          |
-| `camera`          | Pose packets per second, and time from grab to sending                                | Below 1 ms                                    |
-| `body`            | Skeleton packets per second, and time spent waiting for the body model                | Depends on the model                          |
-| `mask`            | Share of depth frames that carry a person mask. Shown only with `enable_segmentation` | Near 100% with a person in view               |
+```
+15:42:10 | camera 29.9 fps, 0 frames lost, longest gap 36 ms | depth sent 29.9 fps, 71 ms after capture | camera poses 29.9/s | people 1 | no depth 12.8%
+```
+
+| Field | Meaning | Healthy at 30 fps |
+| --- | --- | --- |
+| `camera` | Frames received from the camera, frames lost before they reached the software, and the longest time between two captures | Close to 30, 0 lost, gap near 33 ms |
+| `depth sent` | Depth frames sent, and the mean age of the image at that moment | Same rate as the camera |
+| `depth frames SKIPPED` | Depth frames given up because the software was too slow. Shown only when it happens | Not shown |
+| `camera poses` | Tracking packets sent per second | Same rate as the camera |
+| `TRACKING LOST` | Frames in which the camera did not know its position. Shown only when it happens | Not shown |
+| `people` | Largest number of people tracked at the same time | Depends on the scene |
+| `no depth` | Share of pixels without a usable depth value | Depends on the scene |
+| `person mask` | Share of depth frames with a person mask. Shown only with `enable_segmentation` | Near 100% with a person in view |
+
+---
+
+## Log files
+
+Every run creates the folder `logs/<date>_<time>[_<label>]/`. Git ignores it. The camera loop only places a row in memory; separate threads write to the disk. `--no-log` switches the logs off. Old runs are not deleted automatically. One hour needs about 20 MB.
+
+**`frames.csv`: one row per camera frame**
+
+| Column | Meaning |
+| --- | --- |
+| `capture_time` | Time at which the image was taken, clock of the Jetson |
+| `seconds_since_start` | The same, counted from the first frame |
+| `frame_number` | Counts the frames received by the software |
+| `time_since_previous_capture_ms` | 33 is normal at 30 fps. 67 means one lost frame, 100 means two |
+| `frames_lost_before_this_one` | Lost frames, calculated from that time |
+| `frames_lost_total_counted_by_zed_sdk` | Lost frames since the start, as counted by the ZED SDK itself |
+| `failed_camera_reads_before_this_one`, `last_camera_read_error` | Errors reported by the camera, normally 0 and empty |
+| `wait_for_frame_and_depth_calculation_ms` | Duration of the camera call: waiting for the image and calculating its depth and position |
+| `image_age_when_received_ms` | Time from the capture until the camera call was finished. Rises when the calculation is slow, not when frames are lost |
+| `image_age_when_camera_pose_sent_ms`, `image_age_when_depth_sent_ms` | Time from the capture until the result was sent |
+| `depth_encoding_duration_ms`, `depth_sending_duration_ms`, `body_tracking_duration_ms` | Duration of the single steps |
+| `depth_frame_result` | `sent`, or the step before which the depth frame was skipped |
+| `pixels_without_depth_percent` | Share of pixels without a usable depth value |
+| `people_tracked` | Number of tracked people |
+| `camera_tracking_state` | `OK`, or the reason why the camera does not know its position |
+| `camera_position_x_mm`, `_y_mm`, `_z_mm` | Camera position (x right, y up, z backward) |
+| `camera_movement_since_previous_frame_mm`, `camera_rotation_since_previous_frame_degrees` | Movement between two frames. With the camera at rest, this is the trembling of the tracking |
+
+**`system.csv`: one row per second**
+
+Temperatures, supply voltages and currents, processor and graphics clocks, and the counters of over-current events since boot. The sensor names come from the board. A clock that falls during a run, or a counter that rises, means that the Jetson limited itself.
+
+**`clock_requests.csv`: one row per time request of the workstation**
+
+| Column | Meaning |
+| --- | --- |
+| `request_received_time`, `workstation_address`, `request_number` | When, from whom, and the running number given by the workstation |
+| `requests_missing_before_this_one` | Requests that never arrived. Shows losses in the network |
+| `time_since_previous_request_ms` | Time between two requests |
+| `reply_preparation_microseconds` | Time needed to answer |
+
+**`settings.json`** holds the software version and all settings of the run. **`kernel_messages.txt`** holds the USB and power messages of the system. It is written only when the streamer is stopped with Ctrl+C.
 
 ---
 
