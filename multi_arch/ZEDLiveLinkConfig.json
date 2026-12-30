@@ -16,11 +16,11 @@
     "grab_compute_capping_fps": 0
   },
   "PositionalTrackingParameters": {
-    "mode": "GEN_1",
+    "mode": "GEN_3",
     "set_as_static": false,
     "set_floor_as_origin": true,
     "enable_pose_smoothing": true,
-    "enable_area_memory": true,
+    "enable_area_memory": false,
     "enable_imu_fusion": true
   },
   "BodyTrackingParameters":
